@@ -371,6 +371,52 @@ fn tensor_bf16_cow<'d>(
     }
 }
 
+/// Typed 1D F32 payload, widening BF16 exactly as the reference does for GDN
+/// scalars. Backported from upstream d4c24e86 without other model changes.
+#[allow(clippy::cast_ptr_alignment)]
+fn tensor_f32_cow<'d>(
+    tensor: &safetensors::tensor::TensorView<'d>,
+    name: &str,
+) -> Result<Cow<'d, [f32]>> {
+    anyhow::ensure!(
+        tensor.shape().len() == 1,
+        "Tensor '{name}': expected 1D shape, got {:?}",
+        tensor.shape()
+    );
+    if tensor.dtype() == Dtype::BF16 {
+        let bits = tensor_bf16_cow(tensor, name)?;
+        return Ok(Cow::Owned(bits.iter().map(|&b| f32::from(b)).collect()));
+    }
+    anyhow::ensure!(
+        tensor.dtype() == Dtype::F32,
+        "Tensor '{name}': expected dtype F32 or BF16, got {:?}",
+        tensor.dtype()
+    );
+    let data = tensor.data();
+    anyhow::ensure!(
+        data.len().is_multiple_of(std::mem::size_of::<f32>()),
+        "Tensor '{name}': {} bytes is not a whole number of f32 elements",
+        data.len()
+    );
+    if (data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+        // SAFETY: alignment checked; any bit pattern is a valid f32.
+        Ok(Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(
+                data.as_ptr().cast::<f32>(),
+                data.len() / std::mem::size_of::<f32>(),
+            )
+        }))
+    } else {
+        Ok(Cow::Owned(
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect(),
+        ))
+    }
+}
+
 /// One row-consecutive part of a fused matrix: `rows` rows starting at
 /// `row_offset` of a source tensor that must have exactly `src_rows` rows.
 pub struct FusedPart<'a> {
@@ -783,9 +829,8 @@ pub fn load_tensor_2d_col_shard(
     DeviceMatrix::from_host(ctx, &host, rows, cols)
 }
 
-#[allow(clippy::cast_ptr_alignment)]
 /// Load a 1D F32 tensor to GPU as CudaSlice<f32>.
-/// For weights stored in float32 (e.g., A_log, norm.weight in linear attention).
+/// BF16-stored GDN scalars are widened, never reinterpreted as F32 bytes.
 pub fn load_tensor_1d_f32(
     ctx: &DeviceContext,
     shards: &[SafeTensors],
@@ -793,19 +838,10 @@ pub fn load_tensor_1d_f32(
     name: &str,
 ) -> Result<CudaSlice<f32>> {
     let tensor = find_tensor(shards, weight_map, name)?;
-    let data = tensor.data();
-    if data.len() % 4 != 0 {
-        return Err(anyhow::anyhow!(
-            "F32 tensor '{}': data length {} not multiple of 4",
-            name,
-            data.len()
-        ));
-    }
-    let len = data.len() / 4;
-    let slice = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<f32>(), len) };
+    let values = tensor_f32_cow(&tensor, name)?;
     let gpu_data = ctx
         .stream
-        .clone_htod(slice)
+        .clone_htod(values.as_ref())
         .map_err(|e| anyhow::anyhow!("H2D copy failed for '{}': {}", name, e))?;
     Ok(gpu_data)
 }
@@ -923,6 +959,54 @@ mod tests {
     use safetensors::tensor::TensorView;
 
     use super::tensor_bf16_cow;
+    use super::tensor_f32_cow;
+
+    #[test]
+    fn f32_scalar_loader_widens_bf16_exactly_and_preserves_length() {
+        let values = [-0.2578125_f32, -2.859375, 0.95703125, 0.890625];
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        let view = TensorView::new(Dtype::BF16, vec![values.len()], &bytes).unwrap();
+        let decoded = tensor_f32_cow(&view, "A_log").unwrap();
+        assert_eq!(decoded.as_ref(), values);
+        assert_eq!(decoded.len(), values.len());
+    }
+
+    #[test]
+    fn f32_scalar_loader_rejects_other_dtypes_and_matrix_rank() {
+        let bytes = [0u8; 8];
+        for dtype in [Dtype::F16, Dtype::F8_E4M3] {
+            let len = if dtype == Dtype::F8_E4M3 { 8 } else { 4 };
+            let view = TensorView::new(dtype, vec![len], &bytes).unwrap();
+            assert!(tensor_f32_cow(&view, "w").is_err());
+        }
+        for (dtype, shape) in [(Dtype::F32, vec![2, 1]), (Dtype::BF16, vec![2, 2])] {
+            let view = TensorView::new(dtype, shape, &bytes).unwrap();
+            assert!(tensor_f32_cow(&view, "w").is_err());
+        }
+    }
+
+    #[test]
+    fn f32_scalar_loader_handles_aligned_and_unaligned_payloads() {
+        let bits = [0x3f80_0000_u32, 0xbf12_3456];
+        let mut bytes = vec![0u8; 12];
+        let base = bytes.as_ptr() as usize;
+        let aligned = base.next_multiple_of(4) - base;
+        for offset in [aligned, aligned + 1] {
+            for (i, v) in bits.iter().enumerate() {
+                bytes[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let view = TensorView::new(Dtype::F32, vec![2], &bytes[offset..offset + 8]).unwrap();
+            let decoded = tensor_f32_cow(&view, "w").unwrap();
+            assert_eq!(
+                decoded.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                bits
+            );
+            assert_eq!(matches!(decoded, Cow::Borrowed(_)), offset == aligned);
+        }
+    }
 
     #[test]
     fn tensor_bf16_cow_borrows_aligned_and_decodes_unaligned() {
